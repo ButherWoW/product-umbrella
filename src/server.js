@@ -10,7 +10,6 @@ import { createRates, normalizeCurrency } from './currency.js';
 import { readEventLog } from './event-logs.js';
 import { createConversionRecorder, hasRecordedConversion, findRecordedConversion } from './conversion-recorder.js';
 import { createEventMirror } from './event-mirror.js';
-import { createConversionCapCounter, resolveOffer } from './conversion-cap.js';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const dataDir = process.env.DATA_DIR || join(root, 'data');
@@ -122,8 +121,6 @@ const STREAM_ACTIONS = ['offers', 'url', 'not_found', 'campaign'];
 const REDIRECT_METHODS = ['http', 'meta', 'js'];
 // Hops allowed through "send to campaign" streams before giving up (protects against A → B → A loops).
 const MAX_CAMPAIGN_HOPS = 3;
-// Alternative offers followed when an offer's conversion cap is reached (A → B → C → D at most).
-const MAX_ALT_HOPS = 3;
 
 function parseList(raw, normalize, valid) {
   return Array.isArray(raw) ? raw.map(normalize).filter(valid).slice(0, 50) : [];
@@ -290,12 +287,9 @@ async function simulateClick(input, canSee) {
       return finish(c.geoCapUrl ? { outcome: 'redirect', status: 302, url: c.geoCapUrl, reason: `страна ${visitor.country} не разрешена → URL для чужого гео` }
         : { outcome: 'blocked', status: 403, reason: `страна ${visitor.country} не разрешена кампанией` });
     }
-    const routing = await offerRouting(c.streams || []);
-    const capped = routing.excluded;
-    // Every offer that cannot take traffic itself: why, and which alternative takes it (conversion cap) if any.
+    const capped = await cappedOffers(c.streams || []);
     step.streams = (c.streams || []).map((st) => ({ name: st.name, type: st.type || 'regular', enabled: st.enabled !== false, ...explainStream(st, visitor),
-      cappedOffers: (st.offers || (st.offerId ? [st] : [])).filter((o) => routing.reasons.has(o.offerId))
-        .map((o) => ({ offerId: o.offerId, reason: routing.reasons.get(o.offerId), altOfferId: routing.substitutes.get(o.offerId) || null })) }));
+      cappedOffers: (st.offers || []).filter((o) => capped.has(o.offerId)).map((o) => o.offerId) }));
     const matching = (c.streams || []).filter((st) => st.enabled !== false && streamMatches(st, visitor)
       && (st.action || (st.offers ? st.offers.some((o) => !capped.has(o.offerId)) : !capped.has(st.offerId))));
     const typeOf = (st) => st.type || 'regular';
@@ -322,8 +316,7 @@ async function simulateClick(input, canSee) {
     for (const field of TRACK_FIELDS) { const v = query.get(c.paramMap?.[field] || field); if (v) params[field] = v.slice(0, 255); }
     const destinations = top.action === 'url' ? [{ url: top.url, share: 100 }]
       : (() => { const live = (top.offers || [{ offerId: top.offerId, weight: 1 }]).filter((o) => !capped.has(o.offerId)); const total = live.reduce((t, o) => t + (o.weight || 1), 0);
-        return live.map((o) => { const used = routing.substitutes.get(o.offerId) || o.offerId;
-          return { offerId: used, ...(used !== o.offerId ? { insteadOf: o.offerId } : {}), share: Math.round((o.weight || 1) / total * 1000) / 10, url: offers.get(used)?.url || null }; }); })();
+        return live.map((o) => ({ offerId: o.offerId, share: Math.round((o.weight || 1) / total * 1000) / 10, url: offers.get(o.offerId)?.url || null })); })();
     const landing = top.landings?.length ? top.landings.map((l) => landings.get(l.landingId)?.url).filter(Boolean)[0] : null;
     const vars = { ...params, click_id: 'SIMULATION', subid: query.get('subid') || '', campaign: campaignId, device: visitor.device, country: visitor.country || '', cost: '' };
     return finish({ outcome: bot ? 'bot' : 'click', status: 302, stream: top.name,
@@ -442,38 +435,15 @@ async function countTodayClicks(campaign) {
   return countClicks({ campaign, since: todayStart() });
 }
 
-const conversionCaps = createConversionCapCounter({ db, eventsFile,
-  onFallback: (error) => console.warn('[db] conversion cap fallback:', error.message) });
-
-// null when the offer can take traffic, otherwise why not: missing, archived, click_cap (dailyCap) or conversion_cap.
-async function offerState(id) {
-  const offer = offers.get(id);
-  if (!offer) return 'missing';
-  if (offer.archived) return 'archived';
-  if (offer.dailyCap && await countClicks({ offerId: id, since: todayStart() }) >= offer.dailyCap) return 'click_cap';
-  if (offer.conversionCap && await conversionCaps.count(id, offer.capTz) >= offer.conversionCap) return 'conversion_cap';
-  return null;
-}
-
-// For the campaign's stream offers: `excluded` (capped, archived, no usable alternative) are skipped in rotation,
-// `substitutes` maps a conversion-capped offer to the alternative that takes its traffic, `reasons` says why.
-async function offerRouting(streams) {
-  const ids = new Set(streams.flatMap((s) => (s.offers ? s.offers.map((o) => o.offerId) : s.offerId ? [s.offerId] : [])));
-  const states = new Map();
-  const stateOf = async (id) => { if (!states.has(id)) states.set(id, await offerState(id)); return states.get(id); };
-  const excluded = new Set(); const substitutes = new Map(); const reasons = new Map();
+// Offer ids from the campaign's streams whose offer-level dailyCap is reached today.
+async function cappedOffers(streams) {
+  const ids = new Set(streams.flatMap((s) => (s.offers ? s.offers.map((o) => o.offerId) : [s.offerId])));
+  const capped = new Set();
   for (const id of ids) {
-    const state = await stateOf(id);
-    // Unknown offers are left alone (the click answers 404 offer_not_found, as before).
-    if (!state || state === 'missing') continue;
-    reasons.set(id, state);
-    // Pre-compute states along the alternative chain, then resolve it synchronously.
-    for (let alt = offers.get(id)?.altOfferId, seen = new Set([id]); state === 'conversion_cap' && alt && seen.size <= MAX_ALT_HOPS && !seen.has(alt); seen.add(alt), alt = offers.get(alt)?.altOfferId) await stateOf(alt);
-    const route = resolveOffer(id, { stateOf: (x) => (states.has(x) ? states.get(x) : 'missing'), altOf: (x) => offers.get(x)?.altOfferId || null, maxHops: MAX_ALT_HOPS });
-    if (route.offerId) substitutes.set(id, route.offerId);
-    else excluded.add(id);
+    const cap = offers.get(id)?.dailyCap;
+    if (offers.get(id)?.archived || (cap && await countClicks({ offerId: id, since: todayStart() }) >= cap)) capped.add(id);
   }
-  return { excluded, substitutes, reasons };
+  return capped;
 }
 
 function ipv4ToInt(ip) {
@@ -579,34 +549,20 @@ function parseOffer(raw) {
   const urlStr = typeof raw === 'string' ? raw : String(raw?.url || '');
   if (!/^https:\/\//i.test(urlStr)) return null;
   const postbackUrl = raw?.postbackUrl && /^https:\/\//i.test(String(raw.postbackUrl)) ? String(raw.postbackUrl).slice(0, 2048) : null;
+  const payoutType = raw?.payoutType === 'cpc' ? 'cpc' : 'cpa';
+  const payout = raw?.payout === null || raw?.payout === undefined || raw?.payout === '' ? null : (Number.isFinite(Number(raw.payout)) && Number(raw.payout) >= 0 ? Number(raw.payout) : null);
+  const payoutCurrency = /^[A-Z]{3}$/i.test(String(raw?.payoutCurrency || '')) ? String(raw.payoutCurrency).toUpperCase() : null;
   const dailyCap = Number.isInteger(raw?.dailyCap) && raw.dailyCap > 0 ? raw.dailyCap : null;
   const name = typeof raw?.name === 'string' && raw.name.trim() ? raw.name.trim().slice(0, 200) : null;
   const networkId = OFFER_ID_RE.test(String(raw?.networkId || '')) ? String(raw.networkId) : null;
-  // Conversion cap: lead + sale conversions per local day in capTz; when reached, traffic goes to altOfferId.
-  const conversionCap = Number.isInteger(raw?.conversionCap) && raw.conversionCap > 0 ? raw.conversionCap : null;
-  const capTz = typeof raw?.capTz === 'string' && validTimeZone(raw.capTz) ? raw.capTz : 'UTC';
-  const altOfferId = OFFER_ID_RE.test(String(raw?.altOfferId || '')) ? String(raw.altOfferId) : null;
-  return { url: urlStr, postbackUrl, dailyCap, name, networkId, archived: raw?.archived === true, group: typeof raw?.group === 'string' ? raw.group.trim().slice(0, 60) : '',
-    conversionCap, capTz, altOfferId };
-}
-
-// Validation of the conversion-cap fields in POST/PATCH /api/offers (absent fields are not checked).
-function conversionCapError(id, body) {
-  if (body.conversionCap !== undefined && body.conversionCap !== null && !(Number.isInteger(body.conversionCap) && body.conversionCap > 0)) return 'invalid_conversion_cap';
-  if (body.capTz !== undefined && body.capTz !== null && !(typeof body.capTz === 'string' && validTimeZone(body.capTz))) return 'invalid_cap_tz';
-  if (body.altOfferId !== undefined && body.altOfferId !== null && body.altOfferId !== '') {
-    if (String(body.altOfferId) === id) return 'alt_offer_is_self';
-    if (!offers.has(String(body.altOfferId))) return 'alt_offer_not_found';
-  }
-  return null;
+  return { url: urlStr, postbackUrl, payoutType, payout, payoutCurrency, dailyCap, name, networkId, archived: raw?.archived === true, group: typeof raw?.group === 'string' ? raw.group.trim().slice(0, 60) : '' };
 }
 
 async function loadOffers() {
   if (db) {
     try {
-      const { rows } = await db.query('SELECT id, url, postback_url, daily_cap, name, network_id, "group", archived, conversion_cap, cap_tz, alt_offer_id FROM offers');
-      for (const row of rows) if (/^[a-z0-9_-]{2,80}$/i.test(row.id) && /^https:\/\//i.test(row.url)) offers.set(row.id, parseOffer({ url: row.url, postbackUrl: row.postback_url, dailyCap: row.daily_cap, name: row.name, networkId: row.network_id, group: row.group, archived: row.archived === true,
-        conversionCap: row.conversion_cap, capTz: row.cap_tz, altOfferId: row.alt_offer_id }));
+      const { rows } = await db.query('SELECT id, url, postback_url, daily_cap, name, network_id, "group", archived FROM offers');
+      for (const row of rows) if (/^[a-z0-9_-]{2,80}$/i.test(row.id) && /^https:\/\//i.test(row.url)) offers.set(row.id, parseOffer({ url: row.url, postbackUrl: row.postback_url, payoutType: row.payout_type, payout: row.payout, payoutCurrency: row.payout_currency, dailyCap: row.daily_cap, name: row.name, networkId: row.network_id, group: row.group, archived: row.archived === true }));
       return;
     } catch (error) { console.warn('[db] offers load fallback:', error.message); }
   }
@@ -627,7 +583,7 @@ async function saveOffers() {
 
 async function persistOffer(id, value) {
   const offer = typeof value === 'string' ? { url: value, postbackUrl: null } : value;
-  if (db) await db.query('INSERT INTO offers (id, url, postback_url, daily_cap, name, network_id, "group", archived, conversion_cap, cap_tz, alt_offer_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (id) DO UPDATE SET url = EXCLUDED.url, postback_url = EXCLUDED.postback_url, daily_cap = EXCLUDED.daily_cap, name = EXCLUDED.name, network_id = EXCLUDED.network_id, "group" = EXCLUDED."group", archived = EXCLUDED.archived, conversion_cap = EXCLUDED.conversion_cap, cap_tz = EXCLUDED.cap_tz, alt_offer_id = EXCLUDED.alt_offer_id', [id, offer.url, offer.postbackUrl, offer.dailyCap ?? null, offer.name ?? null, offer.networkId ?? null, offer.group ?? '', offer.archived === true, offer.conversionCap ?? null, offer.capTz || 'UTC', offer.altOfferId ?? null]);
+  if (db) await db.query('INSERT INTO offers (id, url, postback_url, payout_type, payout, payout_currency, daily_cap, name, network_id, "group", archived) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT (id) DO UPDATE SET url=EXCLUDED.url, postback_url=EXCLUDED.postback_url, payout_type=EXCLUDED.payout_type, payout=EXCLUDED.payout, payout_currency=EXCLUDED.payout_currency, daily_cap=EXCLUDED.daily_cap, name=EXCLUDED.name, network_id=EXCLUDED.network_id, "group"=EXCLUDED."group", archived=EXCLUDED.archived', [id, offer.url, offer.postbackUrl, offer.payoutType, offer.payout, offer.payoutCurrency, offer.dailyCap ?? null, offer.name ?? null, offer.networkId ?? null, offer.group ?? '', offer.archived === true]);
   else await saveOffers();
 }
 
@@ -770,8 +726,7 @@ async function event(type, payload) {
   await mkdir(dataDir, { recursive: true });
   const record = { id: randomUUID(), type, at: new Date().toISOString(), ...payload };
   await appendFile(eventsFile, `${JSON.stringify(record)}\n`);
-  // `mirrored` settles once PostgreSQL has the event (null without a database).
-  return { mirrored: eventMirror?.enqueue(record) ?? null };
+  eventMirror?.enqueue(record);
 }
 
 async function stats({ campaign = null, allowed = null, from = null, to = null, subid = null, country = null, offer = null, stream = null, currency = rates.defaultCurrency } = {}) {
@@ -1028,17 +983,25 @@ const recordPostback = createConversionRecorder({
     onFallback: (error) => console.warn('[db] currentConversion fallback:', error.message) }),
   windowDaysForClick: (click) => campaigns.get(click.campaign)?.conversionWindowDays,
   record: (payload) => event('conversion', payload),
-  onRecorded: ({ click, clickId, revenue, currency, status, recorded }) => {
-    // Recount the offer's conversion cap now and again once PostgreSQL has the conversion.
-    if (click.offerId) conversionCaps.invalidate(click.offerId, recorded?.mirrored);
+  onRecorded: ({ click, clickId, revenue, currency, status }) => {
     const offer = offers.get(click.offerId);
     if (!offer?.postbackUrl) return;
     const s2sUrl = applyMacros(offer.postbackUrl, { click_id: clickId, revenue: revenue ?? '', currency: currency ?? '', status: status || 'sale' });
-    fetch(s2sUrl, { signal: AbortSignal.timeout(10000) })
-      .then(async (response) => {
-        await response.body?.cancel();
-        if (!response.ok) console.warn('[s2s] postback HTTP:', response.status);
-      }).catch((error) => console.warn('[s2s] postback failed:', error.message));
+    const deliver = async () => {
+      let last = null;
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        try {
+          const response = await fetch(s2sUrl, { signal: AbortSignal.timeout(10000) });
+          await response.body?.cancel();
+          await event('postback_out', { clickId, offerId: click.offerId, url: s2sUrl.replace(/([?&]secret=)[^&]+/i, '$1[redacted]'), statusCode: response.status, attempt });
+          if (response.ok) return;
+          last = new Error(`HTTP ${response.status}`);
+        } catch (error) { last = error; await event('postback_out', { clickId, offerId: click.offerId, url: s2sUrl.replace(/([?&]secret=)[^&]+/i, '$1[redacted]'), statusCode: 0, error: error.message, attempt }); }
+        if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, 250 * attempt));
+      }
+      if (last) console.warn('[s2s] postback failed after retries:', last.message);
+    };
+    deliver().catch((error) => console.warn('[s2s] postback failed:', error.message));
   },
   onDeliveryError: (error) => console.warn('[s2s] postback scheduling failed:', error.message),
 });
@@ -1220,6 +1183,21 @@ async function readAudit({ entity, id, limit }) {
       const item = JSON.parse(lines[i]);
       if (item.type !== 'audit' || (entity && item.entity !== entity) || (id && item.entityId !== id)) continue;
       out.push({ at: item.at, actor: item.actor, action: item.action, entity: item.entity, entityId: item.entityId, changes: item.changes || {} });
+    } catch { /* skip */ }
+  }
+  return out;
+}
+
+async function readPostbacks({ direction, campaign, limit = 200 }) {
+  let lines = [];
+  try { lines = (await readFile(eventsFile, 'utf8')).split('\n'); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  const out = [];
+  for (let i = lines.length - 1; i >= 0 && out.length < limit; i -= 1) {
+    try {
+      const item = JSON.parse(lines[i]);
+      if (item.type !== `postback_${direction}`) continue;
+      if (campaign && item.campaign !== campaign) continue;
+      out.push(item);
     } catch { /* skip */ }
   }
   return out;
@@ -1456,10 +1434,7 @@ const server = http.createServer(async (req, res) => {
         const c = campaigns.get(campaignId);
         if (!c || !c.active) return json(res, 404, { error: 'campaign_not_found_or_inactive' });
         if (!c.streams?.length) return json(res, 404, { error: 'no_streams_configured' });
-        const routing = await offerRouting(c.streams);
-        const picked = pickStream(c.streams, visitor, routing.excluded, c.streamRotation);
-        // A conversion-capped offer hands the click to its alternative; the click is recorded with the offer actually used.
-        if (picked?.offerId && routing.substitutes.has(picked.offerId)) picked.offerId = routing.substitutes.get(picked.offerId);
+        const picked = pickStream(c.streams, visitor, await cappedOffers(c.streams), c.streamRotation);
         if (!picked) return json(res, 404, { error: 'no_matching_stream' });
         const countClick = picked.stream.countClicks !== false;
         const extra = visited.length ? { parentCampaign: visited[0] } : {};
@@ -1488,26 +1463,17 @@ const server = http.createServer(async (req, res) => {
       const [, campaignId, offerId] = match;
       const offer = offers.get(offerId);
       if (!offer || offer.archived) return json(res, 404, { error: 'offer_not_found' });
-      // Conversion cap on an explicit offer: its alternative if one is usable, otherwise capUrl / 429 like the click cap.
-      if (offer.conversionCap) {
-        const routing = await offerRouting([{ offerId }]);
-        const alt = routing.substitutes.get(offerId);
-        if (alt) return await handleClick(campaignId, alt, offers.get(alt).url);
-        const c = campaigns.get(campaignId);
-        if (routing.reasons.get(offerId) === 'conversion_cap' && c?.active) {
-          if (c.capUrl) { res.writeHead(302, { location: c.capUrl, 'cache-control': 'no-store' }); return res.end(); }
-          return json(res, 429, { error: 'offer_conversion_cap_reached', offerId, conversionCap: offer.conversionCap });
-        }
-      }
       return await handleClick(campaignId, offerId, offer.url);
     }
     if (url.pathname === '/postback' && req.method === 'GET') {
       if (postbackSecret && !safeEqual(url.searchParams.get('secret'), postbackSecret)) return json(res, 401, { error: 'invalid_postback_secret' });
+      await event('postback_in', { clickId: url.searchParams.get('click_id') || null, status: url.searchParams.get('status') || 'sale', revenue: url.searchParams.get('revenue') || null, currency: url.searchParams.get('currency') || null });
       try {
         const result = await recordPostback({ clickId: url.searchParams.get('click_id'),
           revenue: url.searchParams.get('revenue'), currency: url.searchParams.get('currency'), status: url.searchParams.get('status') });
         return json(res, 200, result);
       } catch (error) {
+        await event('postback_in', { clickId: url.searchParams.get('click_id') || null, statusCode: error.statusCode || 500, error: error.message });
         if (!error.statusCode) throw error;
         return json(res, error.statusCode, { error: error.message,
           ...(error.conversionWindowDays ? { conversionWindowDays: error.conversionWindowDays } : {}) });
@@ -1653,6 +1619,11 @@ const server = http.createServer(async (req, res) => {
       const entries = await readAudit({ entity, id: entityId, limit: mine ? 2000 : limit });
       return json(res, 200, { entries: mine ? entries.filter((e) => e.actor === req.user.email || (e.entity === 'campaign' && mine.includes(e.entityId))).slice(0, limit) : entries });
     }
+    if (url.pathname === '/api/postbacks' && req.method === 'GET') {
+      if (!(await adminAuthorized(req))) return json(res, 401, { error: 'admin_authorization_required' });
+      const direction = url.searchParams.get('direction') === 'out' ? 'out' : 'in';
+      return json(res, 200, { postbacks: await readPostbacks({ direction, campaign: url.searchParams.get('campaign') || null, limit: Math.min(500, Math.max(1, Number(url.searchParams.get('limit') || 200))) }) });
+    }
     if (url.pathname === '/api/domains' && req.method === 'GET') return json(res, 200, { primary: primaryHost || null, domains: await trackingDomains() });
     if (url.pathname === '/api/rates' && req.method === 'GET') return json(res, 200, { defaultCurrency: rates.defaultCurrency, ...rates.info() });
     if (url.pathname === '/api/landings' && req.method === 'GET') return json(res, 200, { landings: Object.fromEntries(landings) });
@@ -1689,10 +1660,7 @@ const server = http.createServer(async (req, res) => {
       const body = await readJson(req);
       if (!/^[a-z0-9_-]{2,80}$/i.test(String(body.id || '')) || !/^https:\/\//i.test(String(body.url || ''))) return json(res, 400, { error: 'id_and_https_url_required' });
       if (body.networkId !== undefined && body.networkId !== null && !networks.has(String(body.networkId))) return json(res, 400, { error: 'network_not_found' });
-      const capError = conversionCapError(String(body.id), body);
-      if (capError) return json(res, 400, { error: capError });
-      const offer = parseOffer({ url: String(body.url), postbackUrl: body.postbackUrl, dailyCap: body.dailyCap, name: body.name, networkId: body.networkId, archived: body.archived, group: body.group,
-        conversionCap: body.conversionCap, capTz: body.capTz, altOfferId: body.altOfferId });
+      const offer = parseOffer({ url: String(body.url), postbackUrl: body.postbackUrl, payoutType: body.payoutType, payout: body.payout, payoutCurrency: body.payoutCurrency, dailyCap: body.dailyCap, name: body.name, networkId: body.networkId, archived: body.archived, group: body.group });
       if (!offer) return json(res, 400, { error: 'id_and_https_url_required' });
       offers.set(String(body.id), offer);
       await persistOffer(String(body.id), offer);
@@ -1717,10 +1685,7 @@ const server = http.createServer(async (req, res) => {
       const newPostbackUrl = body.postbackUrl !== undefined ? body.postbackUrl : cur.postbackUrl;
       const newDailyCap = body.dailyCap !== undefined ? body.dailyCap : cur.dailyCap;
       if (body.networkId !== undefined && body.networkId !== null && !networks.has(String(body.networkId))) return json(res, 400, { error: 'network_not_found' });
-      const capError = conversionCapError(id, body);
-      if (capError) return json(res, 400, { error: capError });
-      const updated = parseOffer({ url: newUrl, postbackUrl: newPostbackUrl, dailyCap: newDailyCap, name: body.name !== undefined ? body.name : cur.name, networkId: body.networkId !== undefined ? body.networkId : cur.networkId, archived: body.archived !== undefined ? body.archived : cur.archived, group: body.group !== undefined ? body.group : cur.group,
-        conversionCap: body.conversionCap !== undefined ? body.conversionCap : cur.conversionCap, capTz: body.capTz !== undefined ? body.capTz : cur.capTz, altOfferId: body.altOfferId !== undefined ? body.altOfferId : cur.altOfferId });
+      const updated = parseOffer({ url: newUrl, postbackUrl: newPostbackUrl, payoutType: body.payoutType !== undefined ? body.payoutType : cur.payoutType, payout: body.payout !== undefined ? body.payout : cur.payout, payoutCurrency: body.payoutCurrency !== undefined ? body.payoutCurrency : cur.payoutCurrency, dailyCap: newDailyCap, name: body.name !== undefined ? body.name : cur.name, networkId: body.networkId !== undefined ? body.networkId : cur.networkId, archived: body.archived !== undefined ? body.archived : cur.archived, group: body.group !== undefined ? body.group : cur.group });
       if (!updated) return json(res, 400, { error: 'invalid_url' });
       offers.set(id, updated);
       await persistOffer(id, updated);
